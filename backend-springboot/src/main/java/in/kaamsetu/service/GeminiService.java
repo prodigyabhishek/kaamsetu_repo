@@ -435,6 +435,96 @@ public class GeminiService {
     return res;
   }
 
+  public Map<String, Object> discoverScheme(String query, String stateName) {
+    String safeQuery = PrivacyGuard.redactPii(query);
+    String safeState = PrivacyGuard.redactPii(stateName);
+    String searchPrompt = String.join(
+        "\n",
+        "Research the official Indian government welfare scheme: \"" + safeQuery + "\""
+            + (safeState.isEmpty() ? "" : " (State/UT focus: " + safeState + ")") + ".",
+        "Return factual details strictly from official .gov.in or .nic.in sources: full name, Central or State level, state name, benefit summary, official portal URL, 3 key eligibility questions, and 3-4 required preparation documents.",
+        "Never ask for Aadhaar, bank account numbers, or personal PII.");
+
+    Map<String, Object> searchPayload = new HashMap<>();
+    searchPayload.put("model", textModel);
+    searchPayload.put("input", searchPrompt);
+    searchPayload.put("system_instruction", SYSTEM_BASE);
+    searchPayload.put("tools", List.of(Map.of("type", "google_search")));
+    searchPayload.put("store", false);
+
+    JsonNode grounded = callInteractions(searchPayload);
+    List<Map<String, String>> sources = new ArrayList<>();
+    Set<String> seen = new HashSet<>();
+    for (JsonNode step : grounded.path("steps")) {
+      if ("model_output".equals(step.path("type").asText())) {
+        for (JsonNode block : step.path("content")) {
+          if ("text".equals(block.path("type").asText())) {
+            for (JsonNode ann : block.path("annotations")) {
+              String url = ann.path("url").asText("");
+              if ("url_citation".equals(ann.path("type").asText()) && !url.isEmpty() && seen.add(url)) {
+                Map<String, String> src = new HashMap<>();
+                src.put("url", url);
+                if (ann.hasNonNull("title")) {
+                  src.put("title", ann.get("title").asText());
+                }
+                sources.add(src);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    String researchText = extractOutputText(grounded);
+    String structurePrompt = String.join(
+        "\n\n",
+        "Convert this grounded research about \"" + safeQuery + "\" into a valid JSON object matching KaamSetu's SchemeDefinition schema.",
+        "Include keys: id (lowercase_slug), name, shortName, level (central|state), stateCode (all or 2-letter code), stateLabel, sector (Agriculture|Health|Welfare|Housing|Education|Employment), summary, portalUrl, portalLabel, verifiedDate, rulesStatus (ready), benefitLine, documentHint, questions (3 items with id, shortLabel, title, subtitle, why, linkedChecklistId, options[]), checklist (3-4 items with id, title, description, defaultStatus, nextStepHint).",
+        "Grounded research:\n" + researchText);
+
+    Map<String, Object> structPayload = new HashMap<>();
+    structPayload.put("model", textModel);
+    structPayload.put("input", structurePrompt);
+    structPayload.put("system_instruction", SYSTEM_BASE + "\nReturn strictly valid JSON only.");
+    structPayload.put("generation_config", Map.of("thinking_level", "low"));
+    structPayload.put("response_format", Map.of("type", "text", "mime_type", "application/json"));
+    structPayload.put("store", false);
+
+    JsonNode structured = callInteractions(structPayload);
+    String jsonText = extractOutputText(structured);
+    try {
+      Map<String, Object> scheme =
+          objectMapper.readValue(jsonText, new TypeReference<Map<String, Object>>() {});
+      String rawId = String.valueOf(scheme.getOrDefault("id", safeQuery))
+          .toLowerCase()
+          .replaceAll("[^a-z0-9]+", "_")
+          .replaceAll("^_+|_+$", "");
+      if (rawId.length() > 56) {
+        rawId = rawId.substring(0, 56);
+      }
+      if (rawId.isEmpty()) {
+        rawId = "scheme_" + System.currentTimeMillis();
+      }
+      scheme.put("id", rawId);
+      scheme.putIfAbsent("rulesStatus", "ready");
+      scheme.putIfAbsent("verifiedDate", "Synced");
+      scheme.putIfAbsent("sampleDoc", Map.of(
+          "fileName", rawId + "_sample.pdf",
+          "fileSize", "420 KB",
+          "pages", "1 page",
+          "excerptTitle", scheme.getOrDefault("shortName", safeQuery) + " — Sample Paper",
+          "excerptLines", List.of("Official portal: " + scheme.getOrDefault("portalLabel", "myscheme.gov.in")),
+          "fields", List.of()));
+
+      Map<String, Object> result = new HashMap<>();
+      result.put("scheme", scheme);
+      result.put("sources", sources.size() > 5 ? sources.subList(0, 5) : sources);
+      return result;
+    } catch (Exception ex) {
+      throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Failed to structure discovered scheme.", ex);
+    }
+  }
+
   private static String defaultIfBlank(String value, String fallback) {
     return value == null || value.isBlank() ? fallback : value.trim();
   }

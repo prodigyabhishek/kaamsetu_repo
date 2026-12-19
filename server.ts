@@ -222,6 +222,260 @@ async function startServer() {
     res.json(scheme);
   });
 
+  // Live Scheme Discovery & Sync via Gemini + Google Search Grounding
+  app.post('/api/schemes/discover', async (req: Request, res: Response) => {
+    try {
+      const rawQuery = typeof req.body?.query === 'string' ? redactPII(req.body.query.trim()) : '';
+      const rawState = typeof req.body?.stateName === 'string' ? redactPII(req.body.stateName.trim()) : '';
+      if (!rawQuery || rawQuery.length < 3) {
+        res.status(400).json({ error: 'Enter a Central or State scheme name to discover and sync.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: 'Live scheme discovery requires GEMINI_API_KEY in Settings > Secrets.',
+        });
+        return;
+      }
+
+      // Step 1: Grounded search on official Indian government portals
+      const searchPrompt = [
+        `Research the official Indian government welfare scheme: "${rawQuery}"${rawState ? ` (State/UT focus: ${rawState})` : ''}.`,
+        'Return factual details strictly from official .gov.in or .nic.in sources: full official name, whether it is Central or State level, state name, benefit summary, official portal URL, key eligibility checks (3 questions), and required preparation documents (3-4 documents).',
+        'Never ask for or invent Aadhaar, bank account numbers, or personal PII.',
+      ].join('\n');
+
+      const grounded = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: searchPrompt,
+        system_instruction: SYSTEM_BASE,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+
+      const sources: Array<{ url: string; title?: string }> = [];
+      const seenUrls = new Set<string>();
+      for (const step of grounded.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                  seenUrls.add(ann.url);
+                  sources.push({ url: ann.url, title: ann.title });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const researchNotes = grounded.output_text?.trim() || rawQuery;
+
+      // Step 2: Convert grounded research into a strict SchemeDefinition JSON matching Firestore schema
+      const schemeSchema = {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Lowercase slug with underscores only, e.g. pm_surya_ghar' },
+          name: { type: 'string' },
+          shortName: { type: 'string' },
+          level: { type: 'string', enum: ['central', 'state'] },
+          stateCode: { type: 'string', description: 'Lowercase 2-letter code like mh, up, od, or "all" for central' },
+          stateLabel: { type: 'string', description: '"Central Govt" or Indian State/UT name' },
+          sector: { type: 'string', enum: ['Agriculture', 'Health', 'Welfare', 'Housing', 'Education', 'Employment'] },
+          summary: { type: 'string' },
+          portalUrl: { type: 'string' },
+          portalLabel: { type: 'string' },
+          benefitLine: { type: 'string' },
+          documentHint: { type: 'string' },
+          questions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                shortLabel: { type: 'string' },
+                title: { type: 'string' },
+                subtitle: { type: 'string' },
+                why: { type: 'string' },
+                linkedChecklistId: { type: 'string' },
+                options: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      label: { type: 'string' },
+                      hint: { type: 'string' },
+                      effectStatus: { type: 'string', enum: ['ready', 'needs_confirmation', 'missing'] },
+                      effectNote: { type: 'string' },
+                    },
+                    required: ['label', 'hint', 'effectStatus'],
+                  },
+                },
+              },
+              required: ['id', 'shortLabel', 'title', 'subtitle', 'why', 'options'],
+            },
+          },
+          checklist: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                title: { type: 'string' },
+                description: { type: 'string' },
+                defaultStatus: { type: 'string', enum: ['ready', 'needs_confirmation', 'missing', 'not_checked'] },
+                nextStepHint: { type: 'string' },
+              },
+              required: ['id', 'title', 'description', 'defaultStatus', 'nextStepHint'],
+            },
+          },
+        },
+        required: [
+          'id', 'name', 'shortName', 'level', 'stateCode', 'stateLabel',
+          'sector', 'summary', 'portalUrl', 'portalLabel', 'benefitLine',
+          'documentHint', 'questions', 'checklist',
+        ],
+      };
+
+      const structured = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: [
+          `Convert this grounded research about "${rawQuery}" into a clean KaamSetu scheme schema JSON.`,
+          'Provide 3 concise intake questions (2-3 options each) and 3-4 document checklist items linked by id.',
+          'Prefer official .gov.in URLs found in the research.',
+          `Grounded research:\n${researchNotes}`,
+          sources.length > 0 ? `Cited URLs:\n${sources.map((s) => s.url).join('\n')}` : '',
+        ].join('\n\n'),
+        system_instruction: SYSTEM_BASE,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: schemeSchema,
+        },
+        store: false,
+      });
+
+      const parsed = JSON.parse(structured.output_text || '{}') as Record<string, unknown>;
+      const validSectors = new Set(['Agriculture', 'Health', 'Welfare', 'Housing', 'Education', 'Employment']);
+      const slugBase = String(parsed.id || parsed.shortName || rawQuery)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 56) || `scheme_${Date.now()}`;
+
+      const level = parsed.level === 'state' ? 'state' : 'central';
+      const stateCodeRaw = String(parsed.stateCode || (level === 'central' ? 'all' : 'in'))
+        .toLowerCase()
+        .replace(/[^a-z]/g, '')
+        .slice(0, 12);
+      const stateCode = stateCodeRaw.length >= 2 ? stateCodeRaw : level === 'central' ? 'all' : 'in';
+
+      const rawPortalUrl = String(parsed.portalUrl || sources[0]?.url || 'https://www.myscheme.gov.in').trim();
+      const safePortalUrl = /^https?:\/\//i.test(rawPortalUrl)
+        ? rawPortalUrl.slice(0, 290)
+        : `https://${rawPortalUrl}`.slice(0, 290);
+      const portalLabel = String(parsed.portalLabel || safePortalUrl.replace(/^https?:\/\/(www\.)?/i, '').split('/')[0] || 'myscheme.gov.in').slice(0, 115);
+
+      const sector = validSectors.has(String(parsed.sector)) ? String(parsed.sector) : 'Welfare';
+      const todayLabel = new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+
+      const rawChecklist = Array.isArray(parsed.checklist) && parsed.checklist.length > 0
+        ? parsed.checklist.slice(0, 8)
+        : [
+            {
+              id: 'identity_doc',
+              title: 'Official Identity & Residence Proof',
+              description: 'Confirm your state residence / identity certificate matches your application name.',
+              defaultStatus: 'needs_confirmation',
+              nextStepHint: 'Keep original proof ready before visiting the official portal or CSC.',
+            },
+          ];
+
+      const rawQuestions = Array.isArray(parsed.questions) && parsed.questions.length > 0
+        ? parsed.questions.slice(0, 6)
+        : [
+            {
+              id: 'eligibility_check',
+              shortLabel: 'Eligibility',
+              title: `Do you meet the primary eligibility criteria for ${String(parsed.shortName || rawQuery)}?`,
+              subtitle: 'Check official guidelines before applying.',
+              why: 'Ensures you prepare only applicable documents.',
+              linkedChecklistId: String((rawChecklist[0] as Record<string, unknown>)?.id || 'identity_doc'),
+              options: [
+                { label: 'Yes, confirmed', hint: 'Matches official criteria', effectStatus: 'ready' },
+                { label: 'Not sure yet', hint: 'Need to check official portal', effectStatus: 'needs_confirmation' },
+              ],
+            },
+          ];
+
+      const normalizedScheme: BackendScheme = {
+        id: slugBase,
+        name: String(parsed.name || rawQuery).trim().slice(0, 155),
+        shortName: String(parsed.shortName || parsed.name || rawQuery).trim().slice(0, 75),
+        level,
+        stateCode,
+        stateLabel: String(parsed.stateLabel || (level === 'central' ? 'Central Govt' : rawState || 'State Govt')).trim().slice(0, 75),
+        sector,
+        summary: String(parsed.summary || researchNotes).trim().slice(0, 480),
+        portalUrl: safePortalUrl,
+        portalLabel,
+        verifiedDate: `Synced ${todayLabel}`,
+        rulesStatus: 'ready',
+        benefitLine: String(parsed.benefitLine || 'Verify official benefit details on portal').trim().slice(0, 230),
+        documentHint: String(parsed.documentHint || 'Keep identity, bank DBT seeding, and category/residence papers ready').trim().slice(0, 230),
+        questions: rawQuestions,
+        checklist: rawChecklist,
+        sampleDoc: {
+          fileName: `${slugBase}_sample_checklist.pdf`,
+          fileSize: '420 KB',
+          pages: '1 page',
+          excerptTitle: `${String(parsed.shortName || rawQuery).slice(0, 60)} — Sample Verification Paper`,
+          excerptLines: [
+            `Scheme: ${String(parsed.name || rawQuery).slice(0, 100)}`,
+            `Official Portal: ${portalLabel}`,
+            'Only non-sensitive preparation fields are extracted (Zero-PII).',
+          ],
+          fields: [
+            {
+              id: 'applicant_name',
+              label: 'Applicant Name',
+              value: 'Sample Citizen',
+              confidence: 0.96,
+              pageRef: 'Page 1',
+            },
+            {
+              id: 'state_region',
+              label: 'State / Region',
+              value: String(parsed.stateLabel || 'India').slice(0, 60),
+              confidence: 0.95,
+              pageRef: 'Page 1',
+            },
+          ],
+        },
+      };
+
+      // Upsert into runtime catalog so subsequent GET /api/schemes calls include it
+      const existingIdx = BACKEND_SCHEMES.findIndex((s) => s.id === normalizedScheme.id);
+      if (existingIdx >= 0) {
+        BACKEND_SCHEMES[existingIdx] = normalizedScheme;
+      } else {
+        BACKEND_SCHEMES.unshift(normalizedScheme);
+      }
+
+      res.json({
+        scheme: normalizedScheme,
+        sources: sources.slice(0, 5),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to discover scheme right now.';
+      res.status(502).json({ error: message });
+    }
+  });
+
   // Ephemeral Voice Session Token Minting (mirrors Spring Session token minting for Live Voice)
   app.post('/api/voice/session-token', (req: Request, res: Response) => {
     if (!liveAi) {

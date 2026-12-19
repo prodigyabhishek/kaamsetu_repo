@@ -27,7 +27,7 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // Validation Blueprint synced verbatim with firebase-blueprint.json
+    // Validation Blueprint synced verbatim with firebase-blueprint.json (PreparationSession)
     function isValidSession(data, userId) {
       return data.keys().hasAll([
           'ownerId',
@@ -89,6 +89,163 @@ service cloud.firestore {
         && data.status in ['in_progress', 'ready_to_submit']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint synced verbatim with firebase-blueprint.json (SchemeCatalogItem)
+    function isValidScheme(data, schemeId) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'shortName',
+          'level',
+          'stateCode',
+          'stateLabel',
+          'sector',
+          'summary',
+          'portalUrl',
+          'portalLabel',
+          'verifiedDate',
+          'rulesStatus',
+          'benefitLine',
+          'documentHint',
+          'questions',
+          'checklist',
+          'sampleDoc',
+          'isPublished',
+          'ownerId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'name',
+          'shortName',
+          'level',
+          'stateCode',
+          'stateLabel',
+          'sector',
+          'summary',
+          'portalUrl',
+          'portalLabel',
+          'verifiedDate',
+          'rulesStatus',
+          'benefitLine',
+          'documentHint',
+          'questions',
+          'checklist',
+          'sampleDoc',
+          'isPublished',
+          'ownerId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id.size() >= 2
+        && data.id.size() <= 64
+        && data.id.matches('^[a-z0-9_\\-]+$')
+        && data.id == schemeId
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 160
+        && data.shortName is string
+        && data.shortName.size() >= 2
+        && data.shortName.size() <= 80
+        && data.level is string
+        && data.level.size() <= 16
+        && data.level in ['central', 'state']
+        && data.stateCode is string
+        && data.stateCode.size() >= 2
+        && data.stateCode.size() <= 16
+        && data.stateCode.matches('^[a-z]{2,16}$')
+        && data.stateLabel is string
+        && data.stateLabel.size() >= 2
+        && data.stateLabel.size() <= 80
+        && data.sector is string
+        && data.sector.size() <= 32
+        && data.sector in ['Agriculture', 'Health', 'Welfare', 'Housing', 'Education', 'Employment']
+        && data.summary is string
+        && data.summary.size() >= 5
+        && data.summary.size() <= 500
+        && data.portalUrl is string
+        && data.portalUrl.size() >= 8
+        && data.portalUrl.size() <= 300
+        && data.portalLabel is string
+        && data.portalLabel.size() >= 2
+        && data.portalLabel.size() <= 120
+        && data.verifiedDate is string
+        && data.verifiedDate.size() >= 4
+        && data.verifiedDate.size() <= 40
+        && data.rulesStatus is string
+        && data.rulesStatus.size() <= 32
+        && data.rulesStatus in ['ready', 'check_official']
+        && data.benefitLine is string
+        && data.benefitLine.size() >= 2
+        && data.benefitLine.size() <= 240
+        && data.documentHint is string
+        && data.documentHint.size() >= 2
+        && data.documentHint.size() <= 240
+        && data.questions is list
+        && data.questions.size() >= 1
+        && data.questions.size() <= 12
+        && data.questions[0] is map
+        && data.checklist is list
+        && data.checklist.size() >= 1
+        && data.checklist.size() <= 15
+        && data.checklist[0] is map
+        && data.sampleDoc is map
+        && data.sampleDoc.size() <= 10
+        && data.isPublished is bool
+        && data.isPublished == true
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /schemes/{schemeId} {
+      allow get: if isValidId(schemeId)
+        && (resource == null || existing().isPublished == true);
+
+      allow list: if existing().isPublished == true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(schemeId)
+        && isValidScheme(incoming(), schemeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(schemeId)
+        && isValidScheme(incoming(), schemeId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'shortName',
+          'level',
+          'stateCode',
+          'stateLabel',
+          'sector',
+          'summary',
+          'portalUrl',
+          'portalLabel',
+          'verifiedDate',
+          'rulesStatus',
+          'benefitLine',
+          'documentHint',
+          'questions',
+          'checklist',
+          'sampleDoc',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
     }
 
     match /users/{userId}/sessions/{sessionId} {

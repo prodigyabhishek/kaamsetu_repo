@@ -57,12 +57,13 @@ public class KaamSetuApiController {
     status.put("geminiConfigured", geminiService.isConfigured());
     status.put("genAiJavaSdkReady", geminiService.isJavaSdkReady());
     status.put("schemeCount", schemeCatalogService.count());
+    status.put("schemeCatalogStorage", schemeCatalogService.storageMode());
     status.put("persistence", sessionPersistenceService.storageMode());
     status.put("documentStorage", documentStorageService.isGcsActive() ? "gcs-transient" : "transient-memory");
     return status;
   }
 
-  // ---- Backend-Driven Scheme Catalog (43 Central, State & UT Schemes) ----
+  // ---- Backend-Driven & Firestore-Synced Scheme Catalog ----
 
   @GetMapping("/schemes")
   public Map<String, Object> listSchemes(
@@ -72,7 +73,7 @@ public class KaamSetuApiController {
       @RequestParam(required = false) String q) {
     List<Map<String, Object>> filtered =
         schemeCatalogService.listSchemes(level, state, sector, q);
-    return Map.of("schemes", filtered, "total", filtered.size());
+    return Map.of("schemes", filtered, "total", filtered.size(), "count", filtered.size());
   }
 
   @GetMapping("/schemes/{id}")
@@ -81,6 +82,36 @@ public class KaamSetuApiController {
         .findById(id)
         .map(scheme -> Map.<String, Object>of("scheme", scheme))
         .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Scheme not found."));
+  }
+
+  public record DiscoverSchemeRequest(String query, String stateName) {}
+
+  @SuppressWarnings("unchecked")
+  @PostMapping("/schemes/discover")
+  public Map<String, Object> discoverScheme(
+      @RequestHeader(value = "X-KaamSetu-Uid", required = false) String userId,
+      @RequestBody DiscoverSchemeRequest body) {
+    if (body == null || body.query() == null || body.query().trim().length() < 3) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Enter a Central or State scheme name to discover and sync.");
+    }
+    Map<String, Object> discovered = geminiService.discoverScheme(body.query(), body.stateName());
+    Map<String, Object> scheme = (Map<String, Object>) discovered.get("scheme");
+    if (scheme != null) {
+      schemeCatalogService.upsertScheme(scheme, userId);
+    }
+    return discovered;
+  }
+
+  @PostMapping("/schemes/sync")
+  public Map<String, Object> syncSchemes(
+      @RequestHeader(value = "X-KaamSetu-Uid", required = false) String userId) {
+    int synced = schemeCatalogService.syncSeedCatalogToFirestore(userId);
+    schemeCatalogService.refreshFromFirestore();
+    return Map.of(
+        "syncedCount", synced,
+        "totalSchemes", schemeCatalogService.count(),
+        "storage", schemeCatalogService.storageMode());
   }
 
   // ---- Real-Time Voice Ephemeral Token Minting (Spring Session + HMAC) ----

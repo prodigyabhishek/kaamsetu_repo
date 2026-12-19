@@ -12,6 +12,12 @@ import {
   loadUserSessionsFromFirestore,
   saveUserSessionToFirestore,
 } from './utils/sessionStore';
+import {
+  discoverAndSyncScheme,
+  loadSchemesFromFirestore,
+  mergeSchemeCatalogs,
+  syncCatalogToFirestore,
+} from './utils/schemeCatalogStore';
 import { AppHeader } from './components/AppHeader';
 import { NoticeBar } from './components/NoticeBar';
 import { HomeHubView } from './components/HomeHubView';
@@ -58,6 +64,7 @@ function getDefaultAnswers(scheme: SchemeDefinition): Record<string, number> {
 
 export default function App() {
   const [schemes, setSchemes] = useState<SchemeDefinition[]>([]);
+  const [firestoreSchemeIds, setFirestoreSchemeIds] = useState<Set<string>>(() => new Set());
   const [schemesLoading, setSchemesLoading] = useState(true);
   const [schemesError, setSchemesError] = useState<string | null>(null);
 
@@ -89,18 +96,23 @@ export default function App() {
 
   const saveTimerRef = useRef<number | null>(null);
 
-  // 1. Load all schemes dynamically from backend API (/api/schemes)
+  // 1. Load schemes from Cloud Firestore merged with backend API seed catalog (/api/schemes)
   const loadSchemesCatalog = useCallback(async () => {
     setSchemesLoading(true);
     setSchemesError(null);
     try {
-      const loaded = await fetchSchemesFromBackend();
-      if (loaded.length === 0) {
-        throw new Error('Backend scheme catalog returned empty list.');
+      const [backendLoaded, firestoreLoaded] = await Promise.all([
+        fetchSchemesFromBackend().catch(() => [] as SchemeDefinition[]),
+        loadSchemesFromFirestore(),
+      ]);
+      const merged = mergeSchemeCatalogs(backendLoaded, firestoreLoaded);
+      if (merged.length === 0) {
+        throw new Error('Unable to load schemes from Firestore or backend catalog.');
       }
-      setSchemes(loaded);
-      const pmKisan = loaded.find((s) => s.id === 'pm_kisan') ?? loaded[0];
-      setActiveSchemeId((prev) => (loaded.some((s) => s.id === prev) ? prev : pmKisan.id));
+      setFirestoreSchemeIds(new Set(firestoreLoaded.map((s) => s.id)));
+      setSchemes(merged);
+      const pmKisan = merged.find((s) => s.id === 'pm_kisan') ?? merged[0];
+      setActiveSchemeId((prev) => (merged.some((s) => s.id === prev) ? prev : pmKisan.id));
       setAnswersByScheme((prev) =>
         Object.keys(prev).length > 0 ? prev : { [pmKisan.id]: getDefaultAnswers(pmKisan) }
       );
@@ -113,6 +125,31 @@ export default function App() {
       setSchemesLoading(false);
     }
   }, []);
+
+  const handleSyncBaseCatalog = useCallback(async () => {
+    const written = await syncCatalogToFirestore(schemes, firestoreSchemeIds);
+    setFirestoreSchemeIds(new Set(schemes.map((s) => s.id)));
+    return written;
+  }, [schemes, firestoreSchemeIds]);
+
+  const handleDiscoverNewScheme = useCallback(
+    async (schemeQuery: string, stateName?: string) => {
+      const result = await discoverAndSyncScheme(schemeQuery, stateName);
+      setSchemes((prev) => {
+        const withoutDup = prev.filter((s) => s.id !== result.scheme.id);
+        return [result.scheme, ...withoutDup];
+      });
+      if (result.persistedToFirestore) {
+        setFirestoreSchemeIds((prev) => {
+          const next = new Set(prev);
+          next.add(result.scheme.id);
+          return next;
+        });
+      }
+      return result;
+    },
+    []
+  );
 
   useEffect(() => {
     void loadSchemesCatalog();
@@ -453,9 +490,14 @@ export default function App() {
       {currentView === 'directory' && (
         <SchemeDirectoryView
           schemes={schemes}
+          firestoreSchemeIds={firestoreSchemeIds}
+          isSignedIn={Boolean(authUser?.emailVerified)}
           initialQuery={directoryInitialQuery}
           onNavigate={navigate}
           onSelectSchemeAndPrepare={handleSelectSchemeAndPrepare}
+          onSignIn={() => void handleSignIn()}
+          onSyncBaseCatalog={handleSyncBaseCatalog}
+          onDiscoverNewScheme={handleDiscoverNewScheme}
         />
       )}
 
